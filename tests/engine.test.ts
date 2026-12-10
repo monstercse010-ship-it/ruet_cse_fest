@@ -414,3 +414,69 @@ test('Rule compiler handles §1.7 patterns', async () => {
   assert.deepEqual(r2.when, { fact: 'counterparty.is_new', op: 'eq', value: 1 });
   assert.equal(r2.then.reason, 'NONE');
 });
+
+test('LLM compiler retries on 429 and falls back to secondary model within 6s budget', async () => {
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GEMINI_API_KEY;
+  const origModel = process.env.GEMINI_MODEL;
+  const calledModels: string[] = [];
+
+  process.env.GEMINI_API_KEY = 'test-key';
+  process.env.GEMINI_MODEL = 'gemini-flash-lite-latest';
+
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    const u = String(url);
+    const m = /models\/([^:]+):generateContent/.exec(u);
+    calledModels.push(m ? m[1] : u);
+    if (calledModels.length === 1) {
+      return new Response(JSON.stringify({ error: { code: 429 } }), { status: 429 });
+    }
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    rules: [
+                      {
+                        id: 'R-429',
+                        when: { fact: 'event.amount', op: 'gt', value: 1000 },
+                        then: { decision: 'HOLD', reason: 'CARD_TESTING', freeze: false },
+                        stop: false,
+                      },
+                    ],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const t0 = Date.now();
+    const compiled = await compileRule({
+      id: 'R-429',
+      priority: 1,
+      enabled: true,
+      text: 'If the amount is more than 1000 Taka, then hold it for the analysts as card testing, and keep checking the rest.',
+    });
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 6000, `Expected <6000ms, got ${elapsed}ms`);
+    assert.equal(calledModels.length, 2);
+    assert.equal(calledModels[0], 'gemini-flash-lite-latest');
+    assert.equal(calledModels[1], 'gemini-3.5-flash-lite');
+    assert.deepEqual(compiled.when, { fact: 'event.amount', op: 'gt', value: 1000 });
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origKey;
+    if (origModel === undefined) delete process.env.GEMINI_MODEL;
+    else process.env.GEMINI_MODEL = origModel;
+  }
+});

@@ -406,7 +406,7 @@ function matchFactKeyword(clause: string): { fact: string; confident: boolean } 
   if (/card\s+payments?.*15\s*minutes/i.test(low)) {
     return { fact: 'f.card_txn_15m', confident: true };
   }
-  if (/card\s+payments?.*10\s*minutes.*(?:at most 100|100 taka or less|no more than 100)|small\s+card\s+payments?.*10\s*minutes/i.test(low)) {
+  if (/card\s+payments?.*(?:at most 100|100 taka or less|no more than 100).*10\s*minutes|card\s+payments?.*10\s*minutes.*(?:at most 100|100 taka or less|no more than 100)|small\s+card\s+payments?.*10\s*minutes/i.test(low)) {
     return { fact: 'f.small_card_10m', confident: true };
   }
   if (/card\s+payments?.*10\s*minutes/i.test(low)) {
@@ -505,13 +505,13 @@ function matchFactKeyword(clause: string): { fact: string; confident: boolean } 
   if (/dhaka.*hour|hour.*dhaka|hour\s+when\s+the\s+event/i.test(low)) {
     return { fact: 'txn.hour', confident: true };
   }
-  if (/home\s+(?:city|district|geo)|usual\s+(?:city|district)|made\s+from.*home/i.test(low)) {
-    if (/customer(?:'s)?\s+(?:usual\s+(?:city|district)|home)/i.test(low) && !/same\s+as|matches|equals/i.test(low)) {
+  if (/home\s+(?:city|district|geo)|home_geo|usual\s+(?:city|district)|made\s+from.*home/i.test(low)) {
+    if (/customer(?:'s)?\s+(?:usual\s+(?:city|district)|home)|customer\.home_geo/i.test(low) && !/same\s+as|matches|equals|is\s+exactly/i.test(low)) {
       return { fact: 'event.customer.home_geo', confident: true };
     }
     return { fact: 'txn.geo_is_home', confident: true };
   }
-  if (/percent(?:age)?\s+of.*monthly\s+(?:average|outgoing)|monthly\s+average\s+outgoing.*percent/i.test(low)) {
+  if (/percent(?:age)?\s+of.*monthly\s+(?:average|outgoing)|monthly\s+average\s+outgoing.*percent|avg_monthly_out/i.test(low)) {
     return { fact: 'txn.amount_pct_of_monthly_avg', confident: true };
   }
   if (/minutes\s+(?:that\s+had\s+)?passed.*beneficiary|since.*added.*beneficiary/i.test(low)) {
@@ -965,54 +965,239 @@ function validateConditionShape(cond: unknown, depth = 0): cond is Condition {
   return false;
 }
 
-const LLM_SYSTEM_PROMPT = `You compile English bank fraud rules into exact JSON ASTs.
-Output ONLY a JSON object with keys: "when", "then", "stop".
-Schema:
-- when: {"fact": string, "op": "eq"|"neq"|"gt"|"gte"|"lt"|"lte"|"in"|"not_in"|"contains_any"|"is_missing", "value": any} | {"all": [...]} | {"any": [...]} | {"not": ...}
-- then: {"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": "ACCOUNT_TAKEOVER"|"MULE_ACTIVITY"|"SOCIAL_ENGINEERING_SCAM"|"CARD_TESTING"|"DORMANT_REACTIVATION"|"NONE", "freeze": boolean}
-- stop: boolean
+const LLM_SYSTEM_PROMPT = `You compile English bank fraud rules (Rule Language §1.7) into exact JSON ASTs.
+Given a JSON array of {"id": string, "text": string}, return a JSON object:
+{"rules": [{"id": string, "when": <condition>, "then": {"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": <reason>, "freeze": boolean}, "stop": boolean}, ...]}
 
-Valid keywords:
-Event fields: event.type (LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT), event.amount, event.account_id, event.customer.id, event.customer.segment (STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL), event.customer.age_band (18-25, 26-35, 36-45, 46-59, 60+), event.customer.account_age_days, event.customer.last_active_days, event.customer.avg_monthly_out, event.customer.home_geo, event.geo, event.device_id, event.rail (NPSB, BEFTN, RTGS, INTERNAL), event.memo, event.counterparty.account_id, event.counterparty.bank, event.counterparty.name, event.counterparty.first_seen, event.agent_id, event.card_id, event.merchant.id, event.merchant.category, event.merchant.country, event.entry_mode (ONLINE, POS), event.biller_category, event.source, event.source_country, event.success, event.old_device_id, event.new_device_id, event.method, event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, event.ref_seq, event.verdict (FRAUD, LEGIT).
-Built-in facts: account.balance, txn.hour, txn.geo_is_home, txn.amount_pct_of_monthly_avg, counterparty.is_new, counterparty.first_seen_days, counterparty.confirmed_fraud, counterparty.mins_since_beneficiary_add.
-Features: f.agents_90m, f.bills_20m, f.card_30m, f.card_cnt_5m, f.card_count_10m, f.card_max_120m, f.card_max_30m, f.card_txn_15m, f.cash_count_60m, f.cash_max_45m, f.cashouts_10m, f.cp_senders_30m, f.cust_amt_60m, f.dev_big_60m, f.dev_fail_30m, f.dev_people_60m, f.devices_60m, f.failed_25m, f.failed_logins_20m, f.failed_logins_30m, f.failed_logins_45m, f.failed_logins_60m, f.last_memo, f.last_out_memo, f.last_reset_method, f.mins_since_device_change, f.mins_since_fail, f.mins_since_login, f.mins_since_out, f.mins_since_reset, f.mins_since_sim_swap, f.new_device, f.out_cnt_60m, f.out_count_10m, f.out_count_15m, f.out_count_20m, f.out_count_25m, f.out_count_30m, f.out_new_sum_90m, f.out_sum_30m_inc, f.out_sum_15m, f.out_sum_30m, f.out_sum_60m, f.out_sum_90m, f.payers_60m, f.senders_15m, f.senders_to_cp_60m, f.small_card_10m, f.tr_max_60m.
+Condition schema (no other keys):
+- {"fact": string, "op": "eq"|"neq"|"gt"|"gte"|"lt"|"lte"|"in"|"not_in"|"contains_any"|"is_missing", "value": any} (omit "value" or set null for "is_missing")
+- {"all": [<condition>, ...]}
+- {"any": [<condition>, ...]}
+- {"not": <condition>}
 
-If the text mentions a concept or window NOT in the above list, use "unknown.<name>" as the fact. Preserve exact quoted string casing and exact numbers/types.`;
+Reasons: "ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD_TESTING", "DORMANT_REACTIVATION", "NONE".
+"freeze" is true ONLY when decision is "DECLINE" and text says "freeze the account" (otherwise false).
+"stop" is true when text says "don't check any further rules", false when "keep checking the rest".
 
-async function compileWithLLM(raw: RawRule): Promise<CompiledRule | null> {
-  const geminiKey = process.env.GEMINI_API_KEY;
-  const openaiKey = process.env.OPENAI_API_KEY;
-  if (!geminiKey && !openaiKey) return null;
+Conventions (§1.7):
+- Preserve exact quoted string casing, spacing, and Bangla characters.
+- Preserve exact types: "the number 1" -> 1 (number), "the string \\"7000\\"" -> "7000" (string), true/false -> boolean, null -> null.
+- Boundaries: "X or more"/"at least X" -> gte; "X or less"/"no more than X" -> lte; "more than X" -> gt; "less than X" -> lt.
+- "is not equal to"/"is something other than" -> neq; "it is not the case that ..." -> {"not": ...}; "is missing or null" -> is_missing.
+- "is one of" -> in (array); "is none of" -> not_in (array); "contains any of these, ignoring case:" -> contains_any (array of strings); empty list -> [].
+- "it's a transfer to a payee they/this customer have/has never paid before" -> {"fact": "counterparty.is_new", "op": "eq", "value": true}.
+- Match the EXACT time window in minutes (15m vs 30m vs 60m etc.) and whether the current event counts!
+- If a rule mentions a concept, metric, or time window NOT defined in the Keyword Table below (e.g. a risk score or failed logins over 10 minutes), use "unknown.<short_snake_name>" as "fact". NEVER invent a feature name not in the table!
 
+Complete Keyword Table (§2):
+Event types (for event.type): LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT.
+Event fields:
+- event.type, event.amount, event.account_id, event.customer.id
+- event.customer.segment (STUDENT|SALARIED|BUSINESS|ELDERLY|EXPAT_FAMILY|GENERAL)
+- event.customer.age_band (18-25|26-35|36-45|46-59|60+)
+- event.customer.account_age_days, event.customer.last_active_days, event.customer.avg_monthly_out, event.customer.home_geo
+- event.geo, event.device_id, event.rail (NPSB|BEFTN|RTGS|INTERNAL), event.memo
+- event.counterparty.account_id, event.counterparty.bank, event.counterparty.name, event.counterparty.first_seen
+- event.agent_id, event.card_id, event.merchant.id, event.merchant.category, event.merchant.country, event.entry_mode (ONLINE|POS)
+- event.biller_category, event.source, event.source_country, event.success
+- event.old_device_id, event.new_device_id, event.method
+- event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, event.ref_seq, event.verdict (FRAUD|LEGIT)
+Built-in facts:
+- account.balance (available balance just before this event; money-out only)
+- txn.hour (Dhaka hour 0-23; money-out only)
+- txn.geo_is_home (geo == customer.home_geo; money-out with geo only)
+- txn.amount_pct_of_monthly_avg (floor(amount*100/max(1,avg_monthly_out)); money-out only)
+- counterparty.is_new (first_seen is null; TRANSFER only)
+- counterparty.first_seen_days (Dhaka calendar days since first_seen; TRANSFER only)
+- counterparty.confirmed_fraud (payee confirmed fraudster by analyst FRAUD verdict; TRANSFER only)
+- counterparty.mins_since_beneficiary_add (full mins since customer added payee as beneficiary; TRANSFER only)
+Features (exact names only):
+- f.agents_90m: distinct agent_id in MFS_CASHOUT of same account_id in 90m (current counts)
+- f.bills_20m: count BILL_PAY of same account_id in 20m (current does not count)
+- f.card_30m: count CARD_TXN of same card_id in 30m (current does not count)
+- f.card_cnt_5m: count CARD_TXN of same card_id in 5m (current does not count)
+- f.card_count_10m: count CARD_TXN of same card_id in 10m (current does not count)
+- f.card_max_120m: max amount of CARD_TXN of same card_id in 120m (current counts)
+- f.card_max_30m: max amount of CARD_TXN of same card_id in 30m (current does not count)
+- f.card_txn_15m: count CARD_TXN of same card_id in 15m (current does not count)
+- f.cash_count_60m: count MFS_CASHOUT of same customer.id in 60m (current does not count)
+- f.cash_max_45m: max amount of MFS_CASHOUT of same account_id in 45m (current does not count)
+- f.cashouts_10m: count MFS_CASHOUT of same account_id in 10m (current does not count)
+- f.cp_senders_30m: distinct account_id in TRANSFER to same counterparty.account_id in 30m (current counts)
+- f.cust_amt_60m: sum amount over TRANSFER/LOGIN of same customer.id in 60m (current does not count)
+- f.dev_big_60m: count TRANSFER/MFS_CASHOUT of same device_id with amount >= 10000 in 60m (current does not count)
+- f.dev_fail_30m: count failed LOGIN of same device_id in 30m (current does not count)
+- f.dev_people_60m: distinct customer.id in LOGIN/TRANSFER of same device_id in 60m (current does not count)
+- f.devices_60m: distinct device_id in LOGIN of same customer.id in 60m (current does not count)
+- f.failed_25m: count failed LOGIN of same customer.id in 25m (current does not count)
+- f.failed_logins_20m, f.failed_logins_30m, f.failed_logins_45m, f.failed_logins_60m: count failed LOGIN of same customer.id in N min (ONLY N=20,30,45,60 exist)
+- f.last_memo: memo of latest earlier TRANSFER of same account_id
+- f.last_out_memo: memo of latest earlier TRANSFER or MFS_CASHOUT of same account_id
+- f.last_reset_method: method of latest earlier PASSWORD_RESET of same customer.id
+- f.mins_since_device_change: mins since latest DEVICE_CHANGE of same customer.id
+- f.mins_since_fail: mins since latest failed LOGIN of same customer.id
+- f.mins_since_login: mins since latest successful LOGIN of same customer.id
+- f.mins_since_out: mins since latest outgoing payment (TRANSFER/MFS_CASHOUT/CARD_TXN/BILL_PAY) of same account_id
+- f.mins_since_reset: mins since latest PASSWORD_RESET of same customer.id
+- f.mins_since_sim_swap: mins since latest SIM_SWAP of same customer.id
+- f.new_device: new_device_id of latest DEVICE_CHANGE of same customer.id
+- f.out_cnt_60m: count outgoing payments (TRANSFER/MFS_CASHOUT/CARD_TXN/BILL_PAY) of same account_id in 60m (current does not count)
+- f.out_count_10m, f.out_count_15m, f.out_count_20m, f.out_count_25m, f.out_count_30m: count outgoing payments of same account_id in N min (ONLY N=10,15,20,25,30 exist)
+- f.out_new_sum_90m: sum amount of earlier TRANSFER of same account_id with first_seen null/missing in 90m (current does not count)
+- f.out_sum_30m_inc: sum amount of outgoing payments of same account_id in 30m (current counts)
+- f.out_sum_15m, f.out_sum_30m, f.out_sum_60m, f.out_sum_90m: sum amount of outgoing payments of same account_id in N min (ONLY N=15,30,60,90 exist; current does not count)
+- f.payers_60m: distinct account_id in earlier TRANSFER to same counterparty.account_id in 60m (current does not count)
+- f.senders_15m: distinct account_id in TRANSFER to same counterparty.account_id in 15m (current counts)
+- f.senders_to_cp_60m: distinct account_id in TRANSFER to same counterparty.account_id in 60m (current counts)
+- f.small_card_10m: count earlier CARD_TXN of same card_id with amount <= 100 in 10m
+- f.tr_max_60m: max amount of earlier TRANSFER of same account_id in 60m`;
+
+const LLM_TOTAL_BUDGET_MS = 6000;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getGeminiModelCascade(): string[] {
+  const primary = process.env.GEMINI_MODEL || 'gemini-flash-lite-latest';
+  const fallback1 = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite';
+  const fallback2 = 'gemini-3.6-flash';
+  return Array.from(new Set([primary, fallback1, fallback2]));
+}
+
+async function callGeminiBatch(
+  rules: Array<{ id: string; text: string }>,
+  model: string,
+  geminiKey: string,
+  timeoutMs: number
+): Promise<{ status: number; rules?: Array<Record<string, unknown>> }> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 3500);
-
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    let jsonText = '';
-    if (geminiKey) {
-      const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
-      const resp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: LLM_SYSTEM_PROMPT }] },
-            contents: [{ role: 'user', parts: [{ text: raw.text }] }],
-            generationConfig: {
-              temperature: 0,
-              responseMimeType: 'application/json',
-            },
-          }),
+    const resp = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: LLM_SYSTEM_PROMPT }] },
+          contents: [{ role: 'user', parts: [{ text: JSON.stringify(rules) }] }],
+          generationConfig: {
+            temperature: 0,
+            responseMimeType: 'application/json',
+            ...(model.includes('gemini-3.') ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } } : {}),
+          },
+        }),
+      }
+    );
+    if (!resp.ok) {
+      return { status: resp.status };
+    }
+    const data = (await resp.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    const jsonText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+    if (!jsonText) return { status: 502 };
+    const parsed = JSON.parse(jsonText) as
+      | { rules?: Array<Record<string, unknown>> }
+      | Array<Record<string, unknown>>;
+    const arr = Array.isArray(parsed) ? parsed : parsed.rules;
+    if (!Array.isArray(arr)) return { status: 502 };
+    return { status: 200, rules: arr };
+  } catch {
+    return { status: 408 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function compileChunkWithLLM(
+  chunk: RawRule[],
+  geminiKey: string | undefined,
+  openaiKey: string | undefined,
+  deadline: number
+): Promise<Map<string, CompiledRule> | null> {
+  if (chunk.length === 0) return new Map();
+  const payload = chunk.map((r) => ({ id: r.id, text: r.text }));
+
+  if (geminiKey) {
+    const cascade = getGeminiModelCascade();
+    // Retry primary once on 429/timeout, then try fallback models, all within 6s budget
+    const attempts = [cascade[0], cascade[1] ?? cascade[0], cascade[2] ?? cascade[0], cascade[0]];
+    for (let i = 0; i < attempts.length; i++) {
+      const remaining = deadline - Date.now();
+      if (remaining < 400) break;
+      const model = attempts[i];
+      const attemptTimeout = Math.min(i === 0 ? 3800 : 2100, remaining - 50);
+      const res = await callGeminiBatch(payload, model, geminiKey, attemptTimeout);
+      if (process.env.DEBUG_COMPILER) {
+        console.error('[DEBUG_COMPILER]', model, 'chunk=', chunk.length, 'status=', res.status, 'count=', res.rules?.length);
+      }
+
+      if (res.status === 200 && res.rules) {
+        const out = new Map<string, CompiledRule>();
+        const byId = new Map<string, Record<string, unknown>>();
+        for (const item of res.rules) {
+          if (item && typeof item.id === 'string') {
+            byId.set(item.id, item);
+          }
         }
-      );
-      if (!resp.ok) return null;
-      const data = (await resp.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      };
-      jsonText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
-    } else if (openaiKey) {
+        let allValid = true;
+        for (const raw of chunk) {
+          const item = byId.get(raw.id);
+          if (!item || !validateConditionShape(item.when)) {
+            if (process.env.DEBUG_COMPILER) console.error('[DEBUG_COMPILER] bad when for', raw.id, item);
+            allValid = false;
+            break;
+          }
+          const thenObj = item.then as Record<string, unknown> | undefined;
+          if (!thenObj || !DECISION_SET.has(thenObj.decision as Decision)) {
+            if (process.env.DEBUG_COMPILER) console.error('[DEBUG_COMPILER] bad decision for', raw.id, item.then);
+            allValid = false;
+            break;
+          }
+          if (!REASON_SET.has(thenObj.reason as FraudReason)) {
+            if (process.env.DEBUG_COMPILER) console.error('[DEBUG_COMPILER] bad reason for', raw.id, item.then);
+            allValid = false;
+            break;
+          }
+          if (typeof item.stop !== 'boolean') {
+            if (process.env.DEBUG_COMPILER) console.error('[DEBUG_COMPILER] bad stop for', raw.id, item.stop);
+            allValid = false;
+            break;
+          }
+          const det = extractOutcomeAndCondition(raw.text);
+          out.set(raw.id, {
+            id: raw.id,
+            priority: raw.priority,
+            enabled: raw.enabled,
+            when: item.when,
+            then: det.freeze
+              ? { decision: det.decision, reason: det.reason, freeze: true }
+              : { decision: det.decision, reason: det.reason },
+            stop: det.stop,
+          });
+        }
+        if (allValid && out.size === chunk.length) {
+          return out;
+        }
+      }
+
+      // Brief backoff on 429 or 503 if time remains in the 6s budget
+      if ((res.status === 429 || res.status === 503) && i + 1 < attempts.length) {
+        const waitLeft = deadline - Date.now();
+        if (waitLeft > 600) {
+          await sleepMs(150);
+        }
+      }
+    }
+  } else if (openaiKey) {
+    const remaining = deadline - Date.now();
+    if (remaining < 400) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), remaining);
+    try {
       const model = process.env.OPENAI_MODEL || 'gpt-4o-mini';
       const resp = await fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
@@ -1027,59 +1212,129 @@ async function compileWithLLM(raw: RawRule): Promise<CompiledRule | null> {
           response_format: { type: 'json_object' },
           messages: [
             { role: 'system', content: LLM_SYSTEM_PROMPT },
-            { role: 'user', content: raw.text },
+            { role: 'user', content: JSON.stringify(payload) },
           ],
         }),
       });
-      if (!resp.ok) return null;
-      const data = (await resp.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
-      };
-      jsonText = data.choices?.[0]?.message?.content ?? '';
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const jsonText = data.choices?.[0]?.message?.content ?? '';
+        const parsed = JSON.parse(jsonText) as { rules?: Array<Record<string, unknown>> };
+        if (Array.isArray(parsed.rules)) {
+          const out = new Map<string, CompiledRule>();
+          const byId = new Map<string, Record<string, unknown>>();
+          for (const item of parsed.rules) {
+            if (item && typeof item.id === 'string') byId.set(item.id, item);
+          }
+          let allValid = true;
+          for (const raw of chunk) {
+            const item = byId.get(raw.id);
+            if (!item || !validateConditionShape(item.when)) {
+              allValid = false;
+              break;
+            }
+            const det = extractOutcomeAndCondition(raw.text);
+            out.set(raw.id, {
+              id: raw.id,
+              priority: raw.priority,
+              enabled: raw.enabled,
+              when: item.when,
+              then: det.freeze
+                ? { decision: det.decision, reason: det.reason, freeze: true }
+                : { decision: det.decision, reason: det.reason },
+              stop: det.stop,
+            });
+          }
+          if (allValid && out.size === chunk.length) return out;
+        }
+      }
+    } catch {
+      // fall through to deterministic fallback
+    } finally {
+      clearTimeout(timer);
     }
+  }
 
-    if (!jsonText) return null;
-    const parsed = JSON.parse(jsonText) as Record<string, unknown>;
-    if (!validateConditionShape(parsed.when)) return null;
+  return null;
+}
 
-    const thenObj = parsed.then as Record<string, unknown> | undefined;
-    if (!thenObj || !DECISION_SET.has(thenObj.decision as Decision)) return null;
-    if (!REASON_SET.has(thenObj.reason as FraudReason)) return null;
-    if (typeof parsed.stop !== 'boolean') return null;
+async function compileBatchWithLLM(
+  enabledRules: RawRule[]
+): Promise<Map<string, CompiledRule> | null> {
+  if (enabledRules.length === 0) return new Map();
 
-    // Cross-check outcome deterministically
+  const geminiKey = process.env.GEMINI_API_KEY;
+  const openaiKey = process.env.OPENAI_API_KEY;
+  if (!geminiKey && !openaiKey) return null;
+
+  const deadline = Date.now() + LLM_TOTAL_BUDGET_MS;
+  const chunkSize = 5;
+  const chunks: RawRule[][] = [];
+  for (let i = 0; i < enabledRules.length; i += chunkSize) {
+    chunks.push(enabledRules.slice(i, i + chunkSize));
+  }
+
+  const chunkMaps = await Promise.all(
+    chunks.map((c) => compileChunkWithLLM(c, geminiKey, openaiKey, deadline))
+  );
+  const merged = new Map<string, CompiledRule>();
+  for (const m of chunkMaps) {
+    if (m) {
+      for (const [k, v] of m.entries()) {
+        merged.set(k, v);
+      }
+    }
+  }
+  return merged;
+}
+
+export async function compileRule(raw: RawRule): Promise<CompiledRule> {
+  if (!raw.enabled) {
     const det = extractOutcomeAndCondition(raw.text);
     return {
       id: raw.id,
       priority: raw.priority,
-      enabled: raw.enabled,
-      when: parsed.when,
+      enabled: false,
+      when: { all: [] },
       then: det.freeze
         ? { decision: det.decision, reason: det.reason, freeze: true }
         : { decision: det.decision, reason: det.reason },
       stop: det.stop,
     };
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timeout);
   }
-}
-
-export async function compileRule(raw: RawRule): Promise<CompiledRule> {
-  const det = deterministicCompileRule(raw);
-  if (det.confident) {
-    return det.rule;
-  }
-  const llmRule = await compileWithLLM(raw);
+  const batch = await compileBatchWithLLM([raw]);
+  const llmRule = batch?.get(raw.id);
   if (llmRule) {
     return llmRule;
   }
-  return det.rule;
+  return deterministicCompileRule(raw).rule;
 }
 
 export async function compileRuleset(raw: RawRuleset): Promise<CompiledRuleset> {
-  const compiledRules = await Promise.all(raw.rules.map(compileRule));
+  const enabledRules = raw.rules.filter((r) => r.enabled);
+  const llmMap = await compileBatchWithLLM(enabledRules);
+
+  const compiledRules: CompiledRule[] = raw.rules.map((r) => {
+    if (!r.enabled) {
+      const det = extractOutcomeAndCondition(r.text);
+      return {
+        id: r.id,
+        priority: r.priority,
+        enabled: false,
+        when: { all: [] },
+        then: det.freeze
+          ? { decision: det.decision, reason: det.reason, freeze: true }
+          : { decision: det.decision, reason: det.reason },
+        stop: det.stop,
+      };
+    }
+    const fromLlm = llmMap?.get(r.id);
+    if (fromLlm) return fromLlm;
+    return deterministicCompileRule(r).rule;
+  });
+
   return {
     version: raw.version,
     default: {
