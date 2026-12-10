@@ -391,7 +391,52 @@ export class PostgresSessionStore implements SessionStore {
     }
 
     // Transactional loop with row lock and gap waiting
+    let registeredWaiting = false;
+    let knownNextSeq = 0;
+    let knownGapSeq: number | null = null;
+    let knownGapUntilMs: number | null = null;
+
     while (true) {
+      // Lock-free pre-check once registered as waiting, so waiting requests never contend on FOR UPDATE
+      if (
+        registeredWaiting &&
+        knownGapSeq === knownNextSeq &&
+        knownGapUntilMs !== null &&
+        event.seq > knownNextSeq
+      ) {
+        const pollRes = await this.pool.query<{
+          next_expected_seq: number;
+          gap_wait_seq: number | null;
+          gap_wait_until_ms: string | null;
+          now_ms: string;
+        }>(
+          `SELECT next_expected_seq, gap_wait_seq, gap_wait_until_ms,
+                  (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AS now_ms
+           FROM night_sessions
+           WHERE session_id = $1`,
+          [event.session_id]
+        );
+        if (pollRes.rowCount && pollRes.rowCount > 0) {
+          const p = pollRes.rows[0];
+          knownNextSeq = p.next_expected_seq;
+          knownGapSeq = p.gap_wait_seq;
+          knownGapUntilMs = p.gap_wait_until_ms !== null ? Number(p.gap_wait_until_ms) : null;
+          const pNowMs = Number(p.now_ms);
+          if (
+            event.seq > knownNextSeq &&
+            knownGapSeq === knownNextSeq &&
+            knownGapUntilMs !== null &&
+            pNowMs < knownGapUntilMs
+          ) {
+            const dist = event.seq - knownNextSeq;
+            const stepSleep = dist <= 3 ? 20 : 60;
+            const remaining = knownGapUntilMs - pNowMs;
+            await sleep(Math.min(stepSleep, Math.max(5, remaining)));
+            continue;
+          }
+        }
+      }
+
       let waitMs = 0;
       const client = await this.pool.connect();
       try {
@@ -448,15 +493,18 @@ export class PostgresSessionStore implements SessionStore {
         }
 
         if (event.seq > state.next_expected_seq) {
-          if (!state.waiting_seqs.includes(event.seq)) {
+          const alreadyInWaiting = state.waiting_seqs.includes(event.seq);
+          const needGapInit =
+            state.gap_wait_seq !== state.next_expected_seq || state.gap_wait_until_ms === null;
+          if (!alreadyInWaiting) {
             state.waiting_seqs.push(event.seq);
           }
-          if (state.gap_wait_seq !== state.next_expected_seq || state.gap_wait_until_ms === null) {
+          if (needGapInit) {
             state.gap_wait_seq = state.next_expected_seq;
             state.gap_wait_until_ms = nowMs + state.config.gap_timeout_ms;
           }
 
-          if (nowMs >= state.gap_wait_until_ms) {
+          if (nowMs >= state.gap_wait_until_ms!) {
             advancePastMissingSeqs(state);
             if (event.seq > state.next_expected_seq) {
               state.gap_wait_seq = state.next_expected_seq;
@@ -474,22 +522,34 @@ export class PostgresSessionStore implements SessionStore {
                 ]
               );
               await client.query('COMMIT');
-              waitMs = 25;
+              registeredWaiting = true;
+              knownNextSeq = state.next_expected_seq;
+              knownGapSeq = state.gap_wait_seq;
+              knownGapUntilMs = state.gap_wait_until_ms;
+              waitMs = 20;
             }
           } else {
-            waitMs = Math.min(35, Math.max(5, state.gap_wait_until_ms - nowMs));
-            await client.query(
-              `UPDATE night_sessions
-               SET gap_wait_seq = $2, gap_wait_until_ms = $3, waiting_seqs = $4::jsonb, updated_at = NOW()
-               WHERE session_id = $1`,
-              [
-                event.session_id,
-                state.gap_wait_seq,
-                state.gap_wait_until_ms,
-                JSON.stringify(state.waiting_seqs),
-              ]
-            );
+            const dist = event.seq - state.next_expected_seq;
+            const stepSleep = dist <= 3 ? 20 : 60;
+            waitMs = Math.min(stepSleep, Math.max(5, state.gap_wait_until_ms! - nowMs));
+            if (!alreadyInWaiting || needGapInit) {
+              await client.query(
+                `UPDATE night_sessions
+                 SET gap_wait_seq = $2, gap_wait_until_ms = $3, waiting_seqs = $4::jsonb, updated_at = NOW()
+                 WHERE session_id = $1`,
+                [
+                  event.session_id,
+                  state.gap_wait_seq,
+                  state.gap_wait_until_ms,
+                  JSON.stringify(state.waiting_seqs),
+                ]
+              );
+            }
             await client.query('COMMIT');
+            registeredWaiting = true;
+            knownNextSeq = state.next_expected_seq;
+            knownGapSeq = state.gap_wait_seq;
+            knownGapUntilMs = state.gap_wait_until_ms;
           }
         }
 
